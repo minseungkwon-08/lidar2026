@@ -1,0 +1,113 @@
+from YDLidarX2_python.LidarX2 import LidarX2
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import numpy as np
+import signal
+import sys
+
+# ---------------- LiDAR 연결 설정 ----------------
+PORT = "/dev/tty.usbserial-0001"  # 맥북 환경 포트
+lidar = LidarX2(PORT)
+
+if not lidar.open():
+    print("Cannot open lidar")
+    sys.exit(1)
+
+print("Lidar opened. 2D Reflection Matrix Tracker Started.")
+
+# ---------------- 실험 설정 변수 (사용자 입력) ----------------
+# 1. 라이다(선형 모터)의 실제 이동 속도 (단위: m/s)
+# 모터가 직진만 하므로 Y축 속도는 0으로 둡니다.
+LIDAR_VX = 0.1  
+LIDAR_VY = 0.0  
+
+# 2. 평면 거울이 X축(이동 방향)과 이루는 각도 (단위: 도)
+MIRROR_ANGLE_DEG = 30.0  
+
+MAX_RANGE = 1000  # 최대 감지 거리 (mm)
+
+# ---------------- [핵심] 대칭 변환 행렬 계산 ----------------
+# 각도를 라디안으로 변환
+theta = np.deg2rad(MIRROR_ANGLE_DEG)
+
+# 2x2 대칭 변환 행렬을 이용해 가상상(Ghost)의 이론적 속도 벡터 계산
+# v'_x = v_x * cos(2θ) + v_y * sin(2θ)
+GHOST_VX = (np.cos(2 * theta) * LIDAR_VX) + (np.sin(2 * theta) * LIDAR_VY)
+
+# v'_y = v_x * sin(2θ) - v_y * cos(2θ)
+GHOST_VY = (np.sin(2 * theta) * LIDAR_VX) - (np.cos(2 * theta) * LIDAR_VY)
+
+# ---------------- 프로그램 종료 처리 ----------------
+def signal_handler(sig, frame):
+    print("\nExiting...")
+    lidar.close()
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, signal_handler)
+
+# ---------------- Matplotlib 화면 설정 ----------------
+fig, ax = plt.subplots(figsize=(8, 8))
+
+# 화면 상단 정보 텍스트 UI
+info_text = ax.text(0.02, 0.98, '', transform=fig.transFigure, 
+                    verticalalignment='top', fontsize=11, 
+                    bbox=dict(boxstyle='round', facecolor='lightyellow', alpha=0.8))
+
+# ---------------- 데이터 업데이트 및 그리기 ----------------
+def update(frame):
+    measures = lidar.getMeasures()
+    if len(measures) == 0:
+        return
+
+    xs = []
+    ys = []
+
+    # 극좌표계(거리, 각도)를 2D 직교좌표계(x, y)로 변환
+    for m in measures:
+        if 0 < m.distance <= MAX_RANGE:
+            rad = np.deg2rad(m.angle)
+            x = m.distance * np.cos(rad)
+            y = m.distance * np.sin(rad)
+            xs.append(x)
+            ys.append(y)
+
+    ax.clear()
+    
+    # 축 비율을 1:1로 고정하여 기하학적 왜곡 방지
+    ax.set_aspect('equal')
+    ax.set_xlim(-MAX_RANGE, MAX_RANGE)
+    ax.set_ylim(-MAX_RANGE, MAX_RANGE)
+    ax.grid(True, linestyle='--', alpha=0.6)
+    
+    # 1. 라이다 스캔 데이터 그리기 (파란색 점)
+    if xs:
+        ax.scatter(xs, ys, c='blue', s=10, alpha=0.7, label='LiDAR Scan')
+
+    # 2. 라이다 실제 이동 벡터 표시 (초록색 화살표)
+    # 화살표 크기를 눈에 띄게 키우기 위해 속도 값에 3000을 곱해 스케일링합니다.
+    ax.quiver(0, 0, LIDAR_VX, LIDAR_VY, color='green', scale=1, scale_units='xy', 
+              angles='xy', width=0.01, label='LiDAR Velocity')
+
+    # 3. 이론적 고스트 벡터 표시 (빨간색 화살표)
+    ax.quiver(0, 0, GHOST_VX, GHOST_VY, color='red', scale=1, scale_units='xy', 
+              angles='xy', width=0.01, label='Ghost Vector (Theory)')
+    
+    ax.scatter(0, 0, c='black', s=50, label='LiDAR Center') # 원점
+    ax.legend(loc='upper right')
+
+    # 텍스트 UI 데이터 갱신
+    display_text = (
+        f"[ Mirror Angle ]: {MIRROR_ANGLE_DEG}°\n\n"
+        f"[ LiDAR Vector ]\n"
+        f"Vx: {LIDAR_VX:.2f} m/s | Vy: {LIDAR_VY:.2f} m/s\n\n"
+        f"[ Theoretical Ghost Vector ]\n"
+        f"Vx': {GHOST_VX:.2f} m/s | Vy': {GHOST_VY:.2f} m/s"
+    )
+    info_text.set_text(display_text)
+
+# ---------------- 애니메이션 실행 ----------------
+ani = FuncAnimation(fig, update, interval=100, cache_frame_data=False)
+plt.show()
+
+lidar.close()
+
