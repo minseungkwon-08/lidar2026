@@ -1,0 +1,218 @@
+from YDLidarX2_python.LidarX2 import LidarX2
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import numpy as np
+import sys
+from collections import defaultdict
+from time import time
+
+# ---------------- LiDAR 연결 ----------------
+PORT = "/dev/tty.usbserial-0001"
+lidar = LidarX2(PORT)
+
+if not lidar.open():
+    print("Cannot open lidar")
+    sys.exit(1)
+
+# ---------------- 설정값 ----------------
+ACTUATOR_SPEED_MM_S = 8.0
+MAX_RANGE = 1000
+ANGLE_SECTOR_SIZE = 10
+VELOCITY_THRESHOLD_MM_S = ACTUATOR_SPEED_MM_S * 1.6
+TIME_WINDOW = 1.0
+CURVATURE_THRESHOLD = 0.002
+DISPLAY_STAY_TIME = 1.5 # 화면에 점이 남아있는 시간 (초) - 깜빡임 방지용
+
+
+# ---------------- Object Tracker ----------------
+class ObjectTracker:
+    def __init__(self):
+        self.sector_history = defaultdict(list)
+
+    def update(self, angle, distance, timestamp):
+        sector_id = int(angle // ANGLE_SECTOR_SIZE)
+        self.sector_history[sector_id].append((distance, timestamp))
+        self.sector_history[sector_id] = [
+            (d, t)
+            for d, t in self.sector_history[sector_id]
+            if timestamp - t <= TIME_WINDOW
+        ]
+
+    def check_mirror(self, angle, distance):
+        sector_id = int(angle // ANGLE_SECTOR_SIZE)
+        history = self.sector_history[sector_id]
+
+        if len(history) < 3:
+            return False, 0
+
+        distances = np.array([d for d, t in history], dtype=float)
+        times = np.array([t for d, t in history], dtype=float)
+
+        # NaN / Inf 제거
+        mask = np.isfinite(distances) & np.isfinite(times)
+        distances = distances[mask]
+        times = times[mask]
+
+        if len(times) < 3:
+            return False, 0
+
+        x = times - times[0]
+
+        # 시간이 모두 같으면 polyfit 불가
+        if np.allclose(x, 0):
+            return False, 0
+
+        try:
+            slope, _ = np.polyfit(x, distances, 1)
+        except Exception:
+            return False, 0
+
+        velocity = -slope
+
+        if velocity >= VELOCITY_THRESHOLD_MM_S:
+            return True, velocity
+
+        return False, velocity
+
+
+# ---------------- 초기화 ----------------
+tracker = ObjectTracker()
+
+fig = plt.figure(figsize=(10, 8))
+ax = fig.add_subplot(111)
+
+# 전체 360도 맵을 유지할 딕셔너리 {각도: (x, y, 거울여부, 타임스탬프)}
+point_cloud = {}
+
+# 정보 표시용 텍스트 박스 초기화
+info_box = ax.text(0.05, 0.95, '', transform=ax.transAxes, fontsize=12,
+                   verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+
+
+# ---------------- 업데이트 ----------------
+def update(frame):
+    measures = lidar.getMeasures()
+
+    if not measures:
+        return
+
+    current_time = time()
+
+    # 1. 새로 들어온 데이터를 버퍼에 업데이트
+    for m in measures:
+        if not np.isfinite(m.distance) or m.distance <= 0 or m.distance > MAX_RANGE:
+            continue
+
+        tracker.update(m.angle, m.distance, current_time)
+
+        try:
+            is_mirror, velocity = tracker.check_mirror(m.angle, m.distance)
+        except Exception:
+            is_mirror = False
+
+        rad = np.deg2rad(m.angle)
+        x = m.distance * np.cos(rad)
+        y = m.distance * np.sin(rad)
+
+        # 각도를 정수로 변환하여 덮어쓰기 (가장 최근 데이터만 유지)
+        point_cloud[int(m.angle)] = (x, y, is_mirror, current_time)
+
+    # 2. 너무 오래된 데이터 삭제 (깜빡임 방지 및 잔상 제거)
+    keys_to_delete = [angle for angle, data in point_cloud.items() if current_time - data[3] > DISPLAY_STAY_TIME]
+    for angle in keys_to_delete:
+        del point_cloud[angle]
+
+    # 3. 화면에 그릴 리스트로 분리
+    ghost_x, ghost_y = [], []
+    real_x, real_y = [], []
+
+    for x, y, is_mirror, _ in point_cloud.values():
+        if is_mirror:
+            ghost_x.append(x)
+            ghost_y.append(y)
+        else:
+            real_x.append(x)
+            real_y.append(y)
+
+    # 4. 화면 그리기
+    ax.clear()
+    ax.set_xlim(-MAX_RANGE, MAX_RANGE)
+    ax.set_ylim(-MAX_RANGE, MAX_RANGE)
+    ax.set_aspect("equal")
+    ax.grid(True, linestyle='--', alpha=0.5)
+
+    mirror_status = "Flat / None"
+    display_text = "Waiting for mirror data..."
+
+    # 일반 점 렌더링
+    if real_x:
+        ax.scatter(real_x, real_y, c="blue", s=5, label="Normal", alpha=0.6)
+
+    # 거울 점 및 곡률 분석 렌더링
+    if len(ghost_x) > 10:
+        ghost_x_np = np.array(ghost_x)
+        ghost_y_np = np.array(ghost_y)
+
+        mask = np.isfinite(ghost_x_np) & np.isfinite(ghost_y_np)
+        ghost_x_np = ghost_x_np[mask]
+        ghost_y_np = ghost_y_np[mask]
+
+        if len(ghost_x_np) >= 10:
+            try:
+                # 최소제곱법으로 2차 함수 피팅 (x = ay^2 + by + c)
+                coeffs = np.polyfit(ghost_y_np, ghost_x_np, 2)
+                a, b, c = coeffs
+
+                # 곡률 반경(R) 계산
+                if abs(a) > 1e-7: # 0으로 나누기 방지
+                    radius = abs(1.0 / (2.0 * a))
+                else:
+                    radius = float('inf')
+
+                # 상태 판별
+                if abs(a) > CURVATURE_THRESHOLD:
+                    mirror_status = "Curved Mirror"
+                else:
+                    mirror_status = "Flat Mirror"
+
+                # 화면에 표시할 텍스트 업데이트
+                display_text = (
+                    f"Equation: x = {a:.5f}y² + {b:.4f}y + {c:.1f}\n"
+                    f"Radius (R) ≈ {radius:.1f} mm\n"
+                    f"Status: {mirror_status}"
+                )
+
+                # 점 그리기
+                ax.scatter(ghost_x_np, ghost_y_np, c="red", marker="x", s=40, label="Ghost", linewidths=2)
+
+                # 피팅된 초록색 곡선 그리기
+                y_fit = np.linspace(np.min(ghost_y_np), np.max(ghost_y_np), 100)
+                x_fit = np.polyval(coeffs, y_fit)
+                ax.plot(x_fit, y_fit, color="green", linewidth=3, label="Curve Fit")
+
+            except np.linalg.LinAlgError:
+                mirror_status = "Mirror (Fit Error)"
+                display_text = "Fit Error"
+
+    # 중심 위치(라이다) 표시
+    ax.scatter(0, 0, c='black', s=50, label='LiDAR')
+
+    ax.set_title(f"Detection : {mirror_status}", fontsize=14, pad=15)
+    
+    # 텍스트 박스 다시 그리기 (ax.clear() 때문에 지워지므로 매 프레임 재생성)
+    ax.text(0.02, 0.98, display_text, transform=ax.transAxes, fontsize=12,
+            verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.9))
+
+    ax.legend(loc="upper right")
+
+
+# ---------------- Animation ----------------
+ani = FuncAnimation(
+    fig,
+    update,
+    interval=100,
+    cache_frame_data=False
+)
+
+plt.show()
+lidar.close()
