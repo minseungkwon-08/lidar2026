@@ -1,0 +1,310 @@
+from YDLidarX2_python.LidarX2 import LidarX2
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import numpy as np
+import sys
+from collections import defaultdict
+from time import time
+
+# ---------------- LiDAR 연결 ----------------
+PORT = "/dev/tty.usbserial-0001"
+lidar = LidarX2(PORT)
+
+if not lidar.open():
+    print("Cannot open lidar")
+    sys.exit(1)
+
+# ---------------- 설정값 ----------------
+ACTUATOR_SPEED_MM_S = 8.0
+MAX_RANGE = 1000
+ANGLE_SECTOR_SIZE = 10
+VELOCITY_THRESHOLD_MM_S = ACTUATOR_SPEED_MM_S * 1.6
+TIME_WINDOW = 1.0
+CURVATURE_THRESHOLD = 0.002
+
+
+# ---------------- Object Tracker ----------------
+class ObjectTracker:
+    def __init__(self):
+        self.sector_history = defaultdict(list)
+
+    def update(self, angle, distance, timestamp):
+        sector_id = int(angle // ANGLE_SECTOR_SIZE)
+
+        self.sector_history[sector_id].append((distance, timestamp))
+
+        self.sector_history[sector_id] = [
+            (d, t)
+            for d, t in self.sector_history[sector_id]
+            if timestamp - t <= TIME_WINDOW
+        ]
+
+    def check_mirror(self, angle, distance):
+        sector_id = int(angle // ANGLE_SECTOR_SIZE)
+        history = self.sector_history[sector_id]
+
+        if len(history) < 3:
+            return False, 0
+
+        distances = np.array(
+            [d for d, t in history],
+            dtype=float
+        )
+
+        times = np.array(
+            [t for d, t in history],
+            dtype=float
+        )
+
+        # NaN / Inf 제거
+        mask = np.isfinite(distances) & np.isfinite(times)
+
+        distances = distances[mask]
+        times = times[mask]
+
+        if len(times) < 3:
+            return False, 0
+
+        x = times - times[0]
+
+        # 시간이 모두 같으면 polyfit 불가
+        if np.allclose(x, 0):
+            return False, 0
+
+        try:
+            slope, _ = np.polyfit(x, distances, 1)
+        except np.linalg.LinAlgError:
+            return False, 0
+        except Exception:
+            return False, 0
+
+        velocity = -slope
+
+        if velocity >= VELOCITY_THRESHOLD_MM_S:
+            return True, velocity
+
+        return False, velocity
+
+
+# ---------------- 초기화 ----------------
+tracker = ObjectTracker()
+
+fig = plt.figure(figsize=(10, 8))
+ax = fig.add_subplot(111)
+
+ax.set_xlim(-MAX_RANGE, MAX_RANGE)
+ax.set_ylim(-MAX_RANGE, MAX_RANGE)
+ax.set_aspect("equal")
+
+
+# ---------------- 업데이트 ----------------
+def update(frame):
+    measures = lidar.getMeasures()
+
+    if not measures:
+        return
+
+    current_time = time()
+
+    ghost_x = []
+    ghost_y = []
+
+    real_x = []
+    real_y = []
+
+    for m in measures:
+        if not np.isfinite(m.distance):
+            continue
+
+        if m.distance <= 0:
+            continue
+
+        if m.distance > MAX_RANGE:
+            continue
+
+        tracker.update(
+            m.angle,
+            m.distance,
+            current_time
+        )
+
+        try:
+            is_mirror, velocity = tracker.check_mirror(
+                m.angle,
+                m.distance
+            )
+        except Exception as e:
+            print(e)
+            is_mirror = False
+
+        rad = np.deg2rad(m.angle)
+
+        x = m.distance * np.cos(rad)
+        y = m.distance * np.sin(rad)
+
+        if is_mirror:
+            ghost_x.append(x)
+            ghost_y.append(y)
+        else:
+            real_x.append(x)
+            real_y.append(y)
+
+    ax.clear()
+
+    ax.set_xlim(-MAX_RANGE, MAX_RANGE)
+    ax.set_ylim(-MAX_RANGE, MAX_RANGE)
+    ax.set_aspect("equal")
+
+    ax.grid(True)
+
+    mirror_status = "Flat / None"
+
+    ax.scatter(
+        real_x,
+        real_y,
+        c="blue",
+        s=5,
+        label="Normal"
+    )
+
+    if len(ghost_x) > 10:
+        ghost_x_np = np.array(ghost_x)
+        ghost_y_np = np.array(ghost_y)
+
+        mask = np.isfinite(ghost_x_np) & np.isfinite(ghost_y_np)
+
+        ghost_x_np = ghost_x_np[mask]
+        ghost_y_np = ghost_y_np[mask]
+
+        if len(ghost_x_np) >= 10:
+            try:
+                # 거울 곡면 추정 (x = ay^2 + by + c)
+                coeffs = np.polyfit(
+                    ghost_y_np,
+                    ghost_x_np,
+                    2
+                )
+
+                a = coeffs[0]
+                b = coeffs[1]
+                c_coeff = coeffs[2]
+
+                if abs(a) > CURVATURE_THRESHOLD:
+                    mirror_status = "Curved Mirror"
+                    
+                    # ---------------- [탐구 방법론 2] 실제 사물 좌표 복원 ----------------
+                    
+                    # 1. 원의 중심 (x_c, y_c) 및 반지름 R 구하기
+                    y_v = -b / (2 * a)
+                    x_v = a * y_v**2 + b * y_v + c_coeff
+                    
+                    R = abs(1 / (2 * a))
+                    x_c = x_v + 1 / (2 * a)
+                    y_c = y_v
+                    
+                    # 화면에 가상 원의 중심을 주황색 별 모양으로 띄우기
+                    ax.scatter(x_c, y_c, c="orange", marker="*", s=150, label="Mirror Center", zorder=6)
+                    
+                    recovered_x = []
+                    recovered_y = []
+                    
+                    # 2. 광선 추적 (Ray Tracing) 시작
+                    for gx, gy in zip(ghost_x_np, ghost_y_np):
+                        d_total = np.hypot(gx, gy)
+                        theta = np.arctan2(gy, gx)
+                        
+                        B_term = -2 * (x_c * np.cos(theta) + y_c * np.sin(theta))
+                        C_term = x_c**2 + y_c**2 - R**2
+                        discriminant = B_term**2 - 4 * C_term
+                        
+                        if discriminant >= 0:
+                            r_m = (-B_term - np.sqrt(discriminant)) / 2.0
+                            
+                            if 0 < r_m < d_total:
+                                x_m = r_m * np.cos(theta)
+                                y_m = r_m * np.sin(theta)
+                                
+                                alpha = np.arctan2(y_m - y_c, x_m - x_c)
+                                theta_ref = 2 * alpha - theta - np.pi
+                                
+                                d_obj = d_total - r_m
+                                
+                                x_real = x_m + d_obj * np.cos(theta_ref)
+                                y_real = y_m + d_obj * np.sin(theta_ref)
+                                
+                                recovered_x.append(x_real)
+                                recovered_y.append(y_real)
+
+                    # 보라색으로 복원된 좌표 출력 및 텍스트 박스 생성
+                    if recovered_x:
+                        ax.scatter(
+                            recovered_x,
+                            recovered_y,
+                            c="purple",
+                            marker="o",
+                            s=30,
+                            label="Recovered Object",
+                            zorder=5 
+                        )
+                        
+                        # 복원된 사물 좌표들의 평균값(무게중심) 계산
+                        mean_rx = np.mean(recovered_x)
+                        mean_ry = np.mean(recovered_y)
+                        
+                        # 좌측 상단 정보 텍스트 박스 추가
+                        info_text = (
+                            f"Equation: x = {a:.5f}y² + {b:.4f}y + {c_coeff:.1f}\n"
+                            f"Radius (R) ≈ {R:.1f} mm\n"
+                            f"Mirror Center: ({x_c:.1f}, {y_c:.1f})\n"
+                            f"Est. Object: ({mean_rx:.1f}, {mean_ry:.1f})"
+                        )
+                        props = dict(boxstyle='round', facecolor='wheat', alpha=0.8)
+                        ax.text(0.05, 0.95, info_text, transform=ax.transAxes, fontsize=10,
+                                verticalalignment='top', bbox=props)
+
+                else:
+                    mirror_status = "Flat Mirror"
+
+                # 기존 Ghost 점들 그리기
+                ax.scatter(
+                    ghost_x_np,
+                    ghost_y_np,
+                    c="red",
+                    marker="x",
+                    s=40,
+                    label="Ghost"
+                )
+
+                # Curve Fit 선 그리기
+                y_fit = np.linspace(
+                    np.min(ghost_y_np),
+                    np.max(ghost_y_np),
+                    100
+                )
+                x_fit = np.polyval(
+                    coeffs,
+                    y_fit
+                )
+                ax.plot(
+                    x_fit,
+                    y_fit,
+                    color="green",
+                    linewidth=3,
+                    label="Curve Fit"
+                )
+
+            except np.linalg.LinAlgError:
+                mirror_status = "Mirror Error"
+
+    ax.set_title(f"Detection : {mirror_status}")
+    ax.legend(loc="upper right")
+
+# ---------------- Animation ----------------
+ani = FuncAnimation(
+    fig,
+    update,
+    interval=100,
+    cache_frame_data=False
+)
+
+plt.show()
